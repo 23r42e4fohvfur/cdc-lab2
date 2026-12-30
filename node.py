@@ -1,4 +1,4 @@
-"""Logical clocks, causal broadcast, replicated KV store."""
+"""Logical clocks, causal broadcast, replicated KV store and distributed snapshot."""
 import json
 import os
 import queue
@@ -26,7 +26,7 @@ kv = {}
 kv_counters = {}
 
 # A single FIFO outgoing queue per peer. Enqueue under the state lock, so
-# messages are retried in order (even during a network cut).
+# snapshot markers cannot overtake transfers (even after retries).
 outgoing = {peer: queue.Queue() for peer in PEERS}
 
 
@@ -93,6 +93,37 @@ def merge_version(key, version):
                if not happens_before(v["vc"], version["vc"])] + [version]
 
 
+# Part 6: Chandy–Lamport snapshot with FIFO transfer/marker channels.
+balance = 1000
+transfer_received = set()
+snapshots = {}
+
+
+def start_snapshot(snapshot_id, first_marker=None):
+    """Called with lock held; record balance and send markers atomically."""
+    if snapshot_id in snapshots:
+        return
+    open_channels = set(PEERS)
+    if first_marker is not None:
+        open_channels.discard(first_marker)
+    snapshots[snapshot_id] = {
+        "balance": balance,
+        "in_flight": {peer: [] for peer in PEERS},
+        "open_channels": open_channels,
+    }
+    broadcast("/marker", {"id": snapshot_id, "from": NODE_ID})
+
+
+def record_transfer(packet):
+    """Called with lock held; ignore retries of an already-applied transfer."""
+    global balance
+    if packet["id"] in transfer_received:
+        return
+    transfer_received.add(packet["id"])
+    balance += packet["amount"]
+    for snapshot in snapshots.values():
+        if packet["from"] in snapshot["open_channels"]:
+            snapshot["in_flight"][packet["from"]].append(packet["amount"])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,6 +155,25 @@ class Handler(BaseHTTPRequestHandler):
                 result = list(kv.get(key, []))
             return self.reply(200, {"versions": result})
 
+        if path == "/balance":
+            with lock:
+                result = balance
+            return self.reply(200, {"balance": result})
+
+        if path.startswith("/snapshot/"):
+            snapshot_id = unquote(path[len("/snapshot/"):])
+            with lock:
+                snapshot = snapshots.get(snapshot_id)
+                if snapshot is not None:
+                    result = {
+                        "done": not snapshot["open_channels"],
+                        "balance": snapshot["balance"],
+                        "in_flight": {peer: list(amounts) for peer, amounts
+                                      in snapshot["in_flight"].items()},
+                    }
+            if snapshot is None:
+                return self.reply(404, {"error": "unknown snapshot"})
+            return self.reply(200, result)
 
         return self.reply(404, {"error": "not implemented"})
 
@@ -166,6 +216,39 @@ class Handler(BaseHTTPRequestHandler):
                 merge_version(data["key"], data["version"])
             return self.reply(200, {"status": "ok"})
 
+        if path == "/transfer":
+            global balance
+            data = self.body()
+            peer = data["to"]
+            amount = data["amount"]
+            if peer not in PEERS or not isinstance(amount, (int, float)) or amount <= 0:
+                return self.reply(400, {"error": "invalid transfer"})
+            with lock:
+                balance -= amount
+                packet = {"id": str(uuid.uuid4()), "from": NODE_ID, "amount": amount}
+                outgoing[peer].put(("/receive_transfer", packet))
+            return self.reply(200, {"status": "ok"})
+
+        if path == "/receive_transfer":
+            packet = self.body()
+            with lock:
+                record_transfer(packet)
+            return self.reply(200, {"status": "ok"})
+
+        if path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+            with lock:
+                start_snapshot(snapshot_id)
+            return self.reply(200, {"id": snapshot_id})
+
+        if path == "/marker":
+            marker = self.body()
+            snapshot_id = marker["id"]
+            source = marker["from"]
+            with lock:
+                start_snapshot(snapshot_id, source)
+                snapshots[snapshot_id]["open_channels"].discard(source)
+            return self.reply(200, {"status": "ok"})
 
         return self.reply(404, {"error": "not implemented"})
 
