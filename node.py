@@ -10,6 +10,11 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
 
 lamport = 0
+vc = {
+    "node-a": 0,
+    "node-b": 0,
+    "node-c": 0
+}
 messages = []
 received = set()
 lock = threading.Lock()
@@ -68,12 +73,14 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 lamport += 1
+                vc[NODE_ID] += 1
 
                 message = {
                     "id": str(uuid.uuid4()),
                     "text": data["text"],
                     "from": NODE_ID,
-                    "lamport": lamport
+                    "lamport": lamport,
+                    "vc": dict(vc)
                 }
 
                 messages.append(message)
@@ -93,15 +100,17 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 if message["id"] not in received:
-                    lamport = max(
-                        lamport, message["lamport"]
-                    ) + 1
+                    lamport = max(lamport, message["lamport"]) + 1
+
+                    for node in vc:
+                        vc[node] = max(vc[node], message["vc"].get(node, 0))
+
+                    vc[NODE_ID] += 1
 
                     messages.append(message)
                     received.add(message["id"])
 
             return self.reply(200, {"status": "ok"})
-
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
