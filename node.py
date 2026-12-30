@@ -18,7 +18,38 @@ vc = {
 messages = []
 received = set()
 lock = threading.Lock()
+seen = {
+    "node-a": 0,
+    "node-b": 0,
+    "node-c": 0
+}
 
+pending = []
+
+def deliver_pending():
+    global lamport
+
+    changed = True
+
+    while changed:
+        changed = False
+
+        for message in pending[:]:
+            if all(seen[node] >= count
+                   for node, count in message["seen"].items()):
+
+                lamport = max(lamport, message["lamport"]) + 1
+
+                for node in vc:
+                    vc[node] = max(vc[node], message["vc"].get(node, 0))
+
+                vc[NODE_ID] += 1
+
+                messages.append(message)
+                seen[message["from"]] += 1
+
+                pending.remove(message)
+                changed = True
 
 def send_to_peer(peer, message):
     while True:
@@ -80,11 +111,14 @@ class Handler(BaseHTTPRequestHandler):
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
-                    "vc": dict(vc)
+                    "vc": dict(vc),
+                    "seen": dict(seen)
                 }
 
                 messages.append(message)
                 received.add(message["id"])
+                seen[NODE_ID] += 1
+                deliver_pending()
 
             for peer in PEERS:
                 threading.Thread(
@@ -100,17 +134,12 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 if message["id"] not in received:
-                    lamport = max(lamport, message["lamport"]) + 1
-
-                    for node in vc:
-                        vc[node] = max(vc[node], message["vc"].get(node, 0))
-
-                    vc[NODE_ID] += 1
-
-                    messages.append(message)
                     received.add(message["id"])
+                    pending.append(message)
+                    deliver_pending()
 
             return self.reply(200, {"status": "ok"})
+
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
